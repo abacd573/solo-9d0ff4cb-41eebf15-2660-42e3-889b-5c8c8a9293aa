@@ -2,6 +2,8 @@
 """Small command-line client for the supervisor control socket.
 
     python /app/ctl.py restart-manager
+    python /app/ctl.py stop-manager
+    python /app/ctl.py start-manager
     python /app/ctl.py status
 
 Inside the container this is the equivalent of the page's
@@ -37,8 +39,10 @@ def call(cmd: str):
 
 
 def main(argv) -> int:
-    if len(argv) != 2 or argv[1] not in ("restart-manager", "status"):
-        print("usage: ctl.py restart-manager|status", file=sys.stderr)
+    allowed = ("restart-manager", "stop-manager", "start-manager", "status")
+    if len(argv) != 2 or argv[1] not in allowed:
+        print("usage: ctl.py restart-manager|stop-manager|start-manager|status",
+              file=sys.stderr)
         return 2
     reply = call(argv[1])
     print(json.dumps(reply, ensure_ascii=False, indent=2))

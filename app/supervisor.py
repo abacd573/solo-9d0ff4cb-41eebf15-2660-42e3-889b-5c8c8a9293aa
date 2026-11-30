@@ -145,6 +145,33 @@ class Supervisor:
                    f"预览不受影响，继续回收到期与未完成的实例")
         return {"ok": True, "old_pid": old_pid, "new_pid": pid}
 
+    def stop_manager(self):
+        """Pause the manager without restarting it.
+
+        The monitor leaves a deliberately-stopped child alone, so it stays down
+        until ``start_manager``.  Previews keep running on their own; this is
+        the window in which renewal must still work.
+        """
+        child = self.children["manager"]
+        with self.lock:
+            old_pid = child.proc.pid if child.proc else None
+            child.stop(timeout=8.0)  # sets stopping=True, so no auto-restart
+        self.event("manager-stop",
+                   f"管理进程已暂停（pid {old_pid}），到期回收暂停，预览继续独立运行")
+        return {"ok": True, "old_pid": old_pid}
+
+    def start_manager(self):
+        child = self.children["manager"]
+        with self.lock:
+            if child.proc is not None and child.proc.poll() is None:
+                return {"ok": True, "already": True, "new_pid": child.proc.pid}
+            child.stopping = False
+            pid = child.start()
+            child.restart_count += 1
+        self.event("manager-start",
+                   f"管理进程已恢复（pid {pid}），按当前到期时间继续回收")
+        return {"ok": True, "new_pid": pid}
+
     def monitor(self):
         """Restart a crashed process; manager crashes are auto-recovered."""
         while self.running:
@@ -202,6 +229,10 @@ class Supervisor:
                 cmd = request.get("cmd")
                 if cmd == "restart-manager":
                     reply = self.restart_manager()
+                elif cmd == "stop-manager":
+                    reply = self.stop_manager()
+                elif cmd == "start-manager":
+                    reply = self.start_manager()
                 elif cmd == "status":
                     reply = {
                         "ok": True,

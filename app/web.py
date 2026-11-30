@@ -13,6 +13,7 @@ import random
 import re
 import socket
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -87,6 +88,10 @@ def _as_args(cmd: str, args) -> dict:
 
 class AllocationError(RuntimeError):
     pass
+
+
+class ExtendError(RuntimeError):
+    """Renewal refused (bad input, already expired, or being reclaimed)."""
 
 
 def reserve_port(store: Store):
@@ -241,6 +246,74 @@ def request_stop(store: Store, preview_id: int):
         _event(c, "stop-requested", preview_id,
                f"收到手动回收请求：预览 #{preview_id}（端口 {row['port']}）")
     return store.preview(preview_id), None
+
+
+def _publish_extension(preview_id, new_expires_at) -> None:
+    """Tell the running preview about its new deadline.
+
+    The file is replaced atomically and only ever carries a deadline, so the
+    preview can pick it up with no platform process in between -- renewal keeps
+    working while the manager is stopped.  A failure here leaves the database
+    already extended; the manager still honours the new deadline, and a retry
+    rewrites the same file.
+    """
+    path = config.extend_path(preview_id)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    # A unique tmp name per call: several web threads can renew the same
+    # preview at once, and ThreadingHTTPServer shares one process id.
+    tmp = f"{path}.tmp-{os.getpid()}-{threading.get_ident()}-{time.time_ns()}"
+    with open(tmp, "w", encoding="ascii") as fh:
+        fh.write(f"{new_expires_at:.3f}")
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+
+
+def extend_preview(store: Store, preview_id: int, seconds):
+    """Renew a preview by pushing its effective deadline out.
+
+    Every renewal adds to the deadline currently in effect.  The update runs in
+    a single ``BEGIN IMMEDIATE`` transaction, so concurrent submissions are
+    serialized by SQLite and accumulate one after another instead of racing.
+    Renewal is refused once the instance has expired or entered reclamation.
+    """
+    if isinstance(seconds, bool) or not isinstance(seconds, int):
+        raise ExtendError("续期秒数必须是正整数")
+    if seconds <= 0:
+        raise ExtendError("续期秒数必须是正整数")
+    if seconds > config.MAX_EXTEND_SECONDS:
+        raise ExtendError(f"单笔续期不能超过 {config.MAX_EXTEND_SECONDS} 秒")
+
+    with store.write() as c:
+        row = c.execute(
+            "SELECT * FROM previews WHERE id = ?", (preview_id,)
+        ).fetchone()
+        if row is None:
+            raise ExtendError("预览不存在")
+        if row["state"] == "exited":
+            raise ExtendError("实例已退出（已回收），无法续期")
+        if row["state"] in ("stopping", "terminating"):
+            raise ExtendError("实例已进入回收流程，无法续期")
+        if row["expires_at"] <= now():
+            # Expired but not yet reclaimed (e.g. the manager was stopped):
+            # its own deadline has passed, so renewal can no longer take effect.
+            raise ExtendError("实例已到期，续期失败")
+        new_expires = row["expires_at"] + seconds
+        new_ttl = max(1, int(round(new_expires - row["started_at"]))) \
+            if row["started_at"] else row["ttl_seconds"] + seconds
+        c.execute(
+            "UPDATE previews SET expires_at = ?, ttl_seconds = ?, updated_at = ? "
+            "WHERE id = ? AND state IN ('starting','running')",
+            (new_expires, new_ttl, now(), preview_id),
+        )
+        _event(c, "extended", preview_id,
+               f"预览 #{preview_id} 续期 {seconds} 秒：新到期 "
+               f"{fmt_ts(new_expires, with_date=True)}（原进程、原地址不变）")
+    try:
+        _publish_extension(preview_id, new_expires)
+    except OSError as exc:
+        raise ExtendError(f"续期已写入但通知预览进程失败：{exc}") from exc
+    return store.preview(preview_id)
 
 
 def _event(conn, kind, preview_id, message):
@@ -440,6 +513,28 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if len(parts) == 4 and parts[0] == "api" and parts[1] == "previews" \
+                and parts[3] == "extend":
+            preview_id = self._preview_id()
+            body = self._body()
+            seconds = body.get("seconds")
+            if isinstance(seconds, str):
+                try:
+                    seconds = int(seconds.strip())
+                except (AttributeError, ValueError):
+                    seconds = None
+            try:
+                row = extend_preview(self.store, preview_id, seconds)
+            except ExtendError as exc:
+                # 409 for a runtime refusal, 400 for malformed input, 404 missing.
+                msg = str(exc)
+                status = 404 if msg == "预览不存在" else (
+                    400 if "正整数" in msg or "单笔续期" in msg else 409)
+                self._json({"error": msg}, status)
+                return
+            self._json({"preview": preview_view(self.store, row)})
+            return
+
+        if len(parts) == 4 and parts[0] == "api" and parts[1] == "previews" \
                 and parts[3] == "crash" and config.ENABLE_DEMO_TOOLS:
             preview_id = self._preview_id()
             row = self.store.preview(preview_id)
@@ -467,6 +562,17 @@ class Handler(BaseHTTPRequestHandler):
                      None, f"网页请求重启管理进程：{reply.get('old_pid')} → "
                            f"{reply.get('new_pid')}"),
                 )
+            self._json(reply)
+            return
+
+        if path in ("/api/demo/stop-manager", "/api/demo/start-manager") \
+                and config.ENABLE_DEMO_TOOLS:
+            cmd = "stop-manager" if path.endswith("stop-manager") else "start-manager"
+            try:
+                reply = control_call(cmd)
+            except RunnerError as exc:
+                self._json({"error": str(exc)}, 503)
+                return
             self._json(reply)
             return
 

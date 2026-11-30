@@ -83,6 +83,7 @@ class Runner:
     # -- preview lifecycle ---------------------------------------------------
     def start(self, args: dict) -> dict:
         port = int(args["port"])
+        instance_id = str(args.get("instance_id") or "")
         argv = [
             sys.executable, "-I", config.MOCK_PREVIEW,
             "--port", str(port),
@@ -90,11 +91,15 @@ class Runner:
             "--expires-at", f"{float(args['expires_at']):.3f}",
             "--ttl", f"{float(args.get('ttl') or 0):.3f}",
             "--label", str(args.get("label") or ""),
-            "--instance-id", str(args.get("instance_id") or ""),
+            "--instance-id", instance_id,
             "--bind", config.HOST,
         ]
+        if instance_id:
+            argv += ["--extend-file", config.extend_path(instance_id)]
         env = dict(os.environ)
         env["PYTHONUNBUFFERED"] = "1"
+        # The preview reads its renewal file from the same shared volume.
+        env["PREVIEW_DATA_DIR"] = config.DATA_DIR
         try:
             popen = subprocess.Popen(
                 argv,

@@ -155,8 +155,18 @@ class Platform:
     def stop(self, preview_id):
         return http("POST", f"{self.base}/api/previews/{preview_id}/stop", {})
 
+    def extend(self, preview_id, seconds, timeout=15):
+        return http("POST", f"{self.base}/api/previews/{preview_id}/extend",
+                    {"seconds": seconds}, timeout=timeout)
+
     def restart_manager(self):
         return http("POST", self.base + "/api/demo/restart-manager", {}, timeout=40)
+
+    def stop_manager(self):
+        return http("POST", self.base + "/api/demo/stop-manager", {}, timeout=30)
+
+    def start_manager(self):
+        return http("POST", self.base + "/api/demo/start-manager", {}, timeout=30)
 
     def wait_until(self, predicate, timeout=25, interval=0.25, what="condition"):
         deadline = time.time() + timeout

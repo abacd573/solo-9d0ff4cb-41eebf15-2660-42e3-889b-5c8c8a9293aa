@@ -342,6 +342,166 @@ def test_start_failure_recycled():
 
 
 # ---------------------------------------------------------------------------
+# Renewal (extension) scenarios
+# ---------------------------------------------------------------------------
+
+def test_renew_extends_deadline_keeps_address_and_pid():
+    p = harness.Platform()
+    try:
+        p.start()
+        pv = p.create(ttl=30, label="renew-me")
+        pid, url, port = pv["pid"], pv["url"], pv["port"]
+        old_expires = pv["expires_at"]
+
+        status, body = p.extend(pv["id"], 45)
+        assert status == 200, body
+        renewed = body["preview"]
+        assert renewed["state"] == "running", renewed
+        assert abs(renewed["expires_at"] - (old_expires + 45)) < 1.0, renewed
+        # Same process keeps serving at the same address.
+        assert renewed["pid"] == pid and renewed["url"] == url, renewed
+
+        # The running preview itself picks up the new deadline (its sample page
+        # and JSON state show the extended expiry, not the original one).
+        p.wait_until(
+            lambda: harness.http("GET", url + "api/state", timeout=3)[1]
+            ["expires_at"] >= old_expires + 44,
+            what="preview adopted the extended deadline")
+        _, sample = harness.http("GET", url + "api/state")
+        assert sample["pid"] == pid and sample["expires_at"] >= old_expires + 44
+        status, _ = harness.http("GET", url + "healthz")
+        assert status == 200
+
+        # Renewal is refused once the instance is being reclaimed.
+        p.stop(pv["id"])
+        status, body = p.extend(pv["id"], 10)
+        assert status == 409, (status, body)
+        p.preview_until(pv["id"], lambda x: x["state"] == "exited",
+                        what="reclaim after renewal")
+        # And refused again after it has exited.
+        status, body = p.extend(pv["id"], 10)
+        assert status in (404, 409), (status, body)
+        assert harness.wait_free(port)
+        kinds = [e["kind"] for e in p.events()]
+        assert "extended" in kinds
+        return f"deadline {old_expires:.0f} -> {renewed['expires_at']:.0f}, " \
+               f"pid {pid} and {url} unchanged"
+    finally:
+        p.shutdown()
+
+
+def test_concurrent_renewals_accumulate():
+    """Concurrent renewals must each add on top of the current deadline."""
+    import concurrent.futures as cf
+    p = harness.Platform()
+    try:
+        p.start()
+        pv = p.create(ttl=60, label="parallel-renew")
+        base = pv["expires_at"]
+        adds = [3, 5, 7, 11]
+        with cf.ThreadPoolExecutor(max_workers=len(adds)) as pool:
+            results = list(pool.map(lambda s: p.extend(pv["id"], s), adds))
+        assert all(status == 200 for status, _ in results), results
+
+        final = p.preview(pv["id"])
+        expected = base + sum(adds)
+        assert abs(final["expires_at"] - expected) < 1.0, (final, expected)
+        # The running preview converges on the same accumulated deadline; it
+        # polls its extension file every 0.5s, so allow one poll interval.
+        p.wait_until(
+            lambda: abs(harness.http("GET", final["url"] + "api/state",
+                                     timeout=3)[1]["expires_at"] - expected) < 2.0,
+            what="preview converged to the accumulated deadline")
+        _, sample = harness.http("GET", final["url"] + "api/state")
+        assert abs(sample["expires_at"] - expected) < 2.0, (sample, expected)
+        assert final["pid"] == pv["pid"], "process was restarted by renewal"
+        # One event per renewal, none lost.
+        extended = [e for e in p.events() if e["kind"] == "extended"
+                    and e["preview_id"] == pv["id"]]
+        assert len(extended) == len(adds), extended
+        return f"4 concurrent renewals summed to +{sum(adds)}s, deadline {expected:.0f}"
+    finally:
+        p.shutdown()
+
+
+def test_renew_while_manager_stopped_survives_old_deadline():
+    """Manager paused: renewal still works, the preview serves past the old
+    deadline and exits itself at the new one; the manager reclaims on resume."""
+    p = harness.Platform()
+    try:
+        p.start()
+        pv = p.create(ttl=6, label="renew-while-down")
+        url, port, pid = pv["url"], pv["port"], pv["pid"]
+        old_expires = pv["expires_at"]
+
+        # Pause the manager (no auto-restart until we start it again).
+        status, reply = p.stop_manager()
+        assert status == 200 and reply.get("ok"), reply
+        # Wait until the heartbeat is reported stale.
+        p.wait_until(lambda: p.state()["manager"]["alive"] is False,
+                     timeout=15, what="manager offline")
+
+        # Renewal is a web+preview path and must not need the manager.
+        status, body = p.extend(pv["id"], 20)
+        assert status == 200, body
+        new_expires = body["preview"]["expires_at"]
+        assert new_expires > old_expires + 19, body
+
+        # Wait out the ORIGINAL deadline while the manager is still down.
+        time.sleep(max(0.5, old_expires - time.time()) + 1.5)
+        assert p.state()["manager"]["alive"] is False, "manager came back too early"
+        status, sample = harness.http("GET", url + "api/state", timeout=3)
+        assert status == 200, "preview died at the old deadline"
+        assert sample["pid"] == pid, "process changed across the old deadline"
+        assert sample["expires_at"] >= new_expires - 1, sample
+
+        # Resume the manager; it must honour the NEW deadline and reclaim then.
+        status, reply = p.start_manager()
+        assert status == 200 and reply.get("ok"), reply
+        p.wait_until(lambda: p.state()["manager"]["alive"], timeout=25,
+                     what="manager back online")
+        # Still alive immediately after the manager resumes.
+        status, _ = harness.http("GET", url + "healthz", timeout=3)
+        assert status == 200
+        done = p.preview_until(pv["id"], lambda x: x["state"] == "exited",
+                               timeout=45, what="reclaim at the new deadline")
+        assert done["reason"] == "expired", done
+        assert abs(done["expires_at"] - new_expires) < 1.5, done
+        assert harness.wait_free(port)
+        return f"served past old deadline {old_expires:.0f}, reclaimed at {new_expires:.0f}"
+    finally:
+        p.shutdown()
+
+
+def test_renew_rejects_bad_and_late_requests():
+    p = harness.Platform()
+    try:
+        p.start()
+        pv = p.create(ttl=5, label="late-renew")
+
+        # Unknown preview -> 404.
+        status, body = p.extend(999999, 10)
+        assert status == 404, (status, body)
+        # Input validation -> 400.
+        for bad in (0, -5, 1.5, "abc", None, True):
+            status, body = p.extend(pv["id"], bad)
+            assert status == 400, (bad, status, body)
+
+        # After the instance has expired (and been reclaimed), renewal fails.
+        done = p.preview_until(pv["id"], lambda x: x["state"] == "exited",
+                               timeout=30, what="expiry")
+        status, body = p.extend(pv["id"], 10)
+        assert status in (404, 409), (status, body)
+        # The renewal file did not linger after finalization.
+        import glob
+        leftovers = glob.glob(os.path.join(p.data, "extends", "preview-*"))
+        assert not leftovers, leftovers
+        return "invalid input -> 400, unknown -> 404, expired -> refused, file cleaned"
+    finally:
+        p.shutdown()
+
+
+# ---------------------------------------------------------------------------
 # helpers
 # ---------------------------------------------------------------------------
 
@@ -397,6 +557,13 @@ TESTS = [
     ("no reuse before old exit confirmed",
      test_no_port_reused_before_old_exit_confirmed),
     ("busy range produces 409", test_start_failure_recycled),
+    ("renewal extends deadline, keeps address/pid",
+     test_renew_extends_deadline_keeps_address_and_pid),
+    ("concurrent renewals accumulate", test_concurrent_renewals_accumulate),
+    ("renewal while manager stopped survives old deadline",
+     test_renew_while_manager_stopped_survives_old_deadline),
+    ("renewal rejects bad and late requests",
+     test_renew_rejects_bad_and_late_requests),
 ]
 
 

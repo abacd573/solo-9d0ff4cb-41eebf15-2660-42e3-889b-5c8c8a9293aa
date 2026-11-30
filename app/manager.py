@@ -152,6 +152,18 @@ class Manager:
             with self.store.write() as c:
                 write(c)
 
+    @staticmethod
+    def _remove_extend_file(preview_id):
+        """Drop a preview's renewal file once it is finalized, so a later
+        preview reusing the id never inherits a stale deadline."""
+        try:
+            os.remove(config.extend_path(preview_id))
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            sys.stderr.write(f"manager: cannot remove extend file for "
+                             f"preview {preview_id}: {exc}\n")
+
     def _claim_lease(self, preview_id, states):
         """Take / renew the reap lease.  Returns a fresh row or None."""
         with self.store.write() as c:
@@ -413,6 +425,7 @@ class Manager:
                     "updated_at = ? WHERE id = ?",
                     (row["reason"] or "reclaimed", detail, now(), now(), row["id"]),
                 )
+                self._remove_extend_file(row["id"])
                 self._event(
                     "port-taken", row["id"],
                     f"预览 #{row['id']}（端口 {row['port']}）已退出；端口现由"
@@ -443,6 +456,7 @@ class Manager:
                 "DELETE FROM port_claims WHERE port = ? AND preview_id = ?",
                 (row["port"], row["id"]),
             )
+            self._remove_extend_file(row["id"])
             self._event(
                 "reclaimed", row["id"],
                 f"预览 #{row['id']} 已回收，端口 {row['port']} 确认空闲，可再次分配", c)

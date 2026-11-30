@@ -24,6 +24,10 @@ DEFAULT_TTL_SECONDS = _int("PREVIEW_DEFAULT_TTL", 900)
 MAX_TTL_SECONDS = _int("PREVIEW_MAX_TTL", 7 * 24 * 3600)
 MIN_TTL_SECONDS = _int("PREVIEW_MIN_TTL", 5)
 
+# Upper bound (seconds) accepted by a single renewal request.  Renewals add to
+# the deadline that is currently in effect, so repeated requests can go higher.
+MAX_EXTEND_SECONDS = _int("PREVIEW_MAX_EXTEND", 7 * 24 * 3600)
+
 # Manager timings.
 RECONCILE_INTERVAL_SECONDS = _int("PREVIEW_RECONCILE_INTERVAL", 2)
 # Interval of the manager's liveness heartbeat.
@@ -83,3 +87,11 @@ FOREIGN_CONTROL_URL = (
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 MOCK_PREVIEW = os.path.join(APP_DIR, "mock_preview.py")
 CONTROL_SOCKET = os.path.join(DATA_DIR, "control.sock")
+# Per-instance files carrying a renewed deadline to a running preview.  The web
+# process writes them; the preview process (a separate session that survives
+# every platform restart) polls its own file.
+EXTEND_DIR = os.path.join(DATA_DIR, "extends")
+
+
+def extend_path(instance_id) -> str:
+    return os.path.join(EXTEND_DIR, f"preview-{instance_id}.expires")

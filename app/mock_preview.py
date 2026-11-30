@@ -39,6 +39,7 @@ class Server(ThreadingHTTPServer):
     def __init__(self, addr, handler, token, started_at, expires_at, label):
         self.token = token
         self.started_at = started_at
+        # Mutable deadline: a renewal (extension file) only ever pushes it out.
         self.expires_at = expires_at
         self.label = label
         super().__init__(addr, handler)
@@ -141,6 +142,8 @@ def main(argv=None) -> int:
     parser.add_argument("--label", default="")
     parser.add_argument("--instance-id", default="")
     parser.add_argument("--bind", default="0.0.0.0")
+    parser.add_argument("--extend-file", default="",
+                        help="file polled for a renewed (extended) deadline")
     args = parser.parse_args(argv)
 
     started_at = time.time()
@@ -179,8 +182,24 @@ def main(argv=None) -> int:
     signal.signal(signal.SIGINT, on_term)
 
     def deadline_thread():
+        # Own hard deadline, plus a per-instance file the control plane writes
+        # when an operator renews the preview.  Renewals only extend, never
+        # shorten, and work even while the manager/web processes are stopped:
+        # this process is independent and reads the file straight from the
+        # shared data volume.
+        extend_file = args.extend_file
         while not stopping.is_set():
-            left = expires_at - time.time()
+            if extend_file:
+                try:
+                    with open(extend_file, "r", encoding="ascii") as fh:
+                        new_deadline = float(fh.read().strip())
+                except (OSError, ValueError):
+                    new_deadline = 0.0
+                if new_deadline > server.expires_at:
+                    server.expires_at = new_deadline
+                    print(f"PREVIEW_EXTENDED {args.token} {new_deadline:.3f}",
+                          flush=True)
+            left = server.expires_at - time.time()
             if left <= 0:
                 stopping.set()
                 try:
@@ -188,7 +207,7 @@ def main(argv=None) -> int:
                 except Exception:
                     pass
                 return
-            stopping.wait(min(left, 1.0))
+            stopping.wait(min(left, 0.5))
 
     threading.Thread(target=deadline_thread, daemon=True).start()
 

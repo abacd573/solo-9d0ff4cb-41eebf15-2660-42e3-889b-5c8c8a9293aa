@@ -70,7 +70,9 @@ button.small{padding:5px 10px;font-size:12px;border-radius:7px}
 .bar.warn > i{background:linear-gradient(90deg,#f0a63a,#ef5b6b)}
 .detail{margin-top:8px;color:#f3c98b;font-size:12.5px}
 .detail.bad{color:#ff9aa6}
-.actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
+.actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:12px}
+.renew{display:inline-flex;gap:6px;align-items:center}
+.renew-input{width:108px;padding:5px 9px;font-size:12px;border-radius:7px}
 .empty{color:var(--muted);text-align:center;padding:34px 0;border:1px dashed var(--line);
        border-radius:12px}
 .events{max-height:520px;overflow:auto;font-size:12.5px}
@@ -97,7 +99,7 @@ code{font-family:var(--mono);background:#0a1220;border:1px solid #1b2944;border-
 <div class="wrap">
   <header>
     <h1>分支预览平台</h1>
-    <span class="sub">本地 HTTP 样例 · 带到期时间 · 手动回收 · 管理进程可重启</span>
+    <span class="sub">本地 HTTP 样例 · 带到期时间 · 手动回收 · 到期前可续期 · 管理进程可重启</span>
     <span id="mgrPill" class="pill" style="margin-left:auto"><span class="dot"></span>
       <span id="mgrText">管理进程状态读取中…</span></span>
   </header>
@@ -145,12 +147,16 @@ code{font-family:var(--mono);background:#0a1220;border:1px solid #1b2944;border-
         </p>
         <div class="row" style="margin-top:12px">
           <button id="restartMgrBtn" class="ghost">重启管理进程</button>
+          <button id="stopMgrBtn" class="ghost">暂停管理进程</button>
+          <button id="startMgrBtn" class="ghost">恢复管理进程</button>
         </div>
         <p class="note" id="restartHint">等价命令（终端执行）：</p>
         <pre style="background:#0a1220;border:1px solid #1b2944;border-radius:9px;
                     padding:12px;font-family:var(--mono);font-size:12.5px;overflow:auto;
                     margin:6px 0 0">docker compose exec preview-platform \
-  python -I /app/ctl.py restart-manager</pre>
+  python -I /app/ctl.py stop-manager     # 暂停（续期仍可用，回收暂停）
+docker compose exec preview-platform \
+  python -I /app/ctl.py start-manager    # 恢复，按新到期时间回收</pre>
       </div>
     </div>
 
@@ -292,6 +298,11 @@ function renderPreviews(st){
       <div class="actions">
         <button class="ghost small" data-act="open" data-id="${p.id}"
           ${p.url ? '' : 'disabled'}>打开预览</button>
+        <span class="renew" ${liveCtl ? '' : 'style="display:none"'}>
+          <input type="number" min="1" step="1" placeholder="追加秒数"
+            class="renew-input" data-id="${p.id}" aria-label="续期秒数">
+          <button class="small" data-act="extend" data-id="${p.id}">续期</button>
+        </span>
         <button class="danger small" data-act="stop" data-id="${p.id}"
           ${liveCtl ? '' : 'disabled'}>回收</button>
         ${demo}
@@ -304,7 +315,7 @@ function renderEvents(events){
   const box = $('#events');
   const cls = k => k.includes('fail') || k.includes('taken') ? 'bad'
       : (k.includes('reclaim') || k.includes('created') || k.includes('manager')
-         ? 'ok' : (k.includes('held') || k.includes('stop') || k.includes('adopt') ? 'warn' : ''));
+         || k.includes('extended') ? 'ok' : (k.includes('held') || k.includes('stop') || k.includes('adopt') ? 'warn' : ''));
   if(!events.length){ box.innerHTML = '<div class="empty">暂无事件</div>'; return; }
   box.innerHTML = events.map(e => `<div class="event">
     <div class="t">${esc(e.time)}</div>
@@ -352,6 +363,21 @@ document.addEventListener('click', async (ev) => {
       } else if(act === 'open'){
         const p = STATE.previews.find(x => x.id === Number(id));
         if(p && p.url) window.open(p.url, '_blank', 'noopener');
+      } else if(act === 'extend'){
+        const input = document.querySelector(`.renew-input[data-id="${id}"]`);
+        const seconds = Number(input && input.value);
+        if(!Number.isInteger(seconds) || seconds <= 0){
+          toast('请填写要追加的正整数秒数', true);
+          return;
+        }
+        btn.disabled = true;
+        try {
+          const r = await api(`/api/previews/${id}/extend`, {method:'POST',
+            body: JSON.stringify({seconds})});
+          toast(`预览 #${id} 已续期 ${seconds} 秒，新到期 ${r.preview.expires_text}（原地址不变）`);
+          if(input) input.value = '';
+        } catch(e){ toast('续期失败：' + e.message, true); }
+        btn.disabled = false;
       } else if(act === 'crash'){
         const r = await api(`/api/previews/${id}/crash`, {method:'POST', body:'{}'});
         toast(`已模拟进程崩溃：${JSON.stringify(r.runner)}`);
@@ -383,6 +409,20 @@ document.addEventListener('click', async (ev) => {
     setTimeout(refresh, 800);
     return;
   }
+  if(ev.target.id === 'stopMgrBtn' || ev.target.id === 'startMgrBtn'){
+    const stopping = ev.target.id === 'stopMgrBtn';
+    const path = stopping ? '/api/demo/stop-manager' : '/api/demo/start-manager';
+    const btn = ev.target;
+    btn.disabled = true;
+    try {
+      await api(path, {method:'POST', body:'{}'});
+      toast(stopping ? '管理进程已暂停：回收暂停，预览继续运行，仍可续期'
+                     : '管理进程已恢复：按当前到期时间继续回收');
+    } catch(e){ toast(e.message, true); }
+    btn.disabled = false;
+    setTimeout(refresh, 800);
+    return;
+  }
 });
 
 $('#createBtn').addEventListener('click', async () => {
@@ -398,6 +438,16 @@ $('#createBtn').addEventListener('click', async () => {
     refresh();
   } catch(e) { toast(e.message, true); }
   btn.disabled = false; btn.textContent = '启动预览';
+});
+
+// Pressing Enter inside a renewal input is the same as clicking its 续期 button.
+document.addEventListener('keydown', (ev) => {
+  if(ev.target.classList && ev.target.classList.contains('renew-input') &&
+     ev.key === 'Enter'){
+    const btn = document.querySelector(
+      `button[data-act="extend"][data-id="${ev.target.dataset.id}"]`);
+    if(btn) btn.click();
+  }
 });
 
 refresh();
